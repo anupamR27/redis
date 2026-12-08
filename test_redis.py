@@ -238,5 +238,104 @@ class RedisServerTests(unittest.TestCase):
             self.assertEqual(terminator, b"\r\n")
 
 
+
+    def test_concurrent_writes_same_key(self):
+        number_of_clients = 20
+
+        shared_key = b"shared-key"
+
+        # Each client will write a different value
+        values = [
+            f"value-{i}".encode()
+            for i in range(number_of_clients)
+        ]
+
+        # Make all clients ready before starting
+        start_barrier = threading.Barrier(number_of_clients)
+
+        def bulk_string(value):
+            return (
+                b"$" + str(len(value)).encode()
+                + b"\r\n" + value + b"\r\n"
+            )
+
+        def client_task(client_id):
+            value = values[client_id]
+
+            # Every client writes to the SAME key
+            set_request = (
+                b"*3\r\n"
+                + bulk_string(b"SET")
+                + bulk_string(shared_key)
+                + bulk_string(value)
+            )
+
+            with socket.create_connection(
+                (HOST, PORT), timeout=5
+            ) as client:
+
+                with client.makefile("rb") as reader:
+
+                    # Wait for all clients to be ready
+                    start_barrier.wait(timeout=5)
+
+                    # Send SET request
+                    client.sendall(set_request)
+
+                    # Receive server response
+                    response = reader.readline()
+
+                    return response
+
+        # Launch all clients concurrently
+        with ThreadPoolExecutor(
+            max_workers=number_of_clients
+        ) as executor:
+
+            futures = [
+                executor.submit(client_task, i)
+                for i in range(number_of_clients)
+            ]
+
+            responses = [
+                future.result(timeout=10)
+                for future in futures
+            ]
+
+        # Verify that every SET operation succeeded
+        for response in responses:
+            self.assertEqual(response, b"+OK\r\n")
+
+        # Now retrieve the final value of the shared key
+        get_request = (
+            b"*2\r\n"
+            + bulk_string(b"GET")
+            + bulk_string(shared_key)
+        )
+
+        with socket.create_connection(
+            (HOST, PORT), timeout=5
+        ) as client:
+
+            with client.makefile("rb") as reader:
+
+                client.sendall(get_request)
+
+                length_line = reader.readline()
+
+                # Verify that we received a bulk string
+                self.assertTrue(length_line.startswith(b"$"))
+                self.assertNotEqual(length_line, b"$-1\r\n")
+
+                value_length = int(length_line[1:-2])
+
+                actual_value = reader.read(value_length)
+                terminator = reader.read(2)
+
+                self.assertEqual(terminator, b"\r\n")
+
+        # Final value must be one of the submitted values
+        self.assertIn(actual_value, values)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
