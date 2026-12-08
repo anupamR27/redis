@@ -1,7 +1,9 @@
-
 import socket
 import unittest
 import time
+from concurrent.futures import ThreadPoolExecutor
+import threading
+
 
 HOST = "127.0.0.1"
 PORT = 6379
@@ -149,6 +151,91 @@ class RedisServerTests(unittest.TestCase):
                 # Verify the expired key is inaccessible
                 client.sendall(get_request)
                 self.assertEqual(reader.readline(), b"$-1\r\n")
+
+    def test_concurrent_clients(self):
+        number_of_clients = 20
+
+        # Make all clients start their requests together
+        start_barrier = threading.Barrier(number_of_clients)
+
+        def bulk_string(value):
+            return (
+                b"$" + str(len(value)).encode() +
+                b"\r\n" + value + b"\r\n"
+            )
+
+        def client_task(client_id):
+            key = f"concurrent-key-{client_id}".encode()
+            value = f"concurrent-value-{client_id}".encode()
+
+            set_request = (
+                b"*3\r\n"
+                + bulk_string(b"SET")
+                + bulk_string(key)
+                + bulk_string(value)
+            )
+
+            get_request = (
+                b"*2\r\n"
+                + bulk_string(b"GET")
+                + bulk_string(key)
+            )
+
+            with socket.create_connection(
+                (HOST, PORT), timeout=5
+            ) as client:
+
+                with client.makefile("rb") as reader:
+
+                    # Wait until all clients are ready
+                    start_barrier.wait(timeout=5)
+
+                    # Store a unique key
+                    client.sendall(set_request)
+                    set_response = reader.readline()
+
+                    # Retrieve the same key
+                    client.sendall(get_request)
+
+                    length_line = reader.readline()
+                    actual_value = reader.read(len(value))
+                    terminator = reader.read(2)
+
+                    return (
+                        set_response,
+                        length_line,
+                        actual_value,
+                        terminator,
+                        value
+                    )
+
+        # Run 20 clients simultaneously
+        with ThreadPoolExecutor(
+            max_workers=number_of_clients
+        ) as executor:
+
+            futures = [
+                executor.submit(client_task, i)
+                for i in range(number_of_clients)
+            ]
+
+            results = [
+                future.result(timeout=10)
+                for future in futures
+            ]
+
+        # Verify every client's results
+        for set_response, length_line, actual_value, terminator, expected_value in results:
+
+            self.assertEqual(set_response, b"+OK\r\n")
+
+            expected_length = (
+                b"$" + str(len(expected_value)).encode() + b"\r\n"
+            )
+
+            self.assertEqual(length_line, expected_length)
+            self.assertEqual(actual_value, expected_value)
+            self.assertEqual(terminator, b"\r\n")
 
 
 if __name__ == "__main__":
