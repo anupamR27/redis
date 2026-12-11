@@ -337,5 +337,182 @@ class RedisServerTests(unittest.TestCase):
         # Final value must be one of the submitted values
         self.assertIn(actual_value, values)
 
+
+
+    def test_rejects_unsupported_resp_type(self):
+        # This is a RESP simple string, not an array of bulk strings
+        request = b"+PING\r\n"
+
+        with socket.create_connection(
+            (HOST, PORT), timeout=3
+        ) as client:
+
+            with client.makefile("rb") as reader:
+
+                # Send the unsupported request
+                client.sendall(request)
+
+                # Read the server's protocol error
+                response = reader.readline()
+
+                # Verify that the server rejected the request
+                self.assertTrue(
+                    response.startswith(b"-ERR Protocol error:"),
+                    f"Unexpected response: {response!r}"
+                )
+
+                # Verify that the server closed the connection
+                self.assertEqual(reader.read(1), b"")
+
+
+    def test_rejects_negative_array_length(self):
+        # Invalid RESP array length
+        request = b"*-1\r\n"
+
+        with socket.create_connection(
+            (HOST, PORT), timeout=3
+        ) as client:
+
+            with client.makefile("rb") as reader:
+
+                # Send malformed request
+                client.sendall(request)
+
+                # Receive protocol error
+                response = reader.readline()
+
+                # Verify that the server rejects it
+                self.assertTrue(
+                    response.startswith(b"-ERR Protocol error:"),
+                    f"Unexpected response: {response!r}"
+                )
+
+                # Verify that the connection is closed
+                self.assertEqual(reader.read(1), b"")
+
+
+    def test_rejects_negative_bulk_length(self):
+        # Invalid negative bulk-string length
+        request = b"*1\r\n$-2\r\n"
+
+        with socket.create_connection(
+            (HOST, PORT), timeout=3
+        ) as client:
+
+            with client.makefile("rb") as reader:
+
+                client.sendall(request)
+
+                response = reader.readline()
+
+                # Verify protocol error
+                self.assertTrue(
+                    response.startswith(b"-ERR Protocol error:"),
+                    f"Unexpected response: {response!r}"
+                )
+
+                # Verify connection closed
+                self.assertEqual(reader.read(1), b"")
+
+
+    def test_rejects_incorrect_crlf(self):
+        # PING has a four-byte payload, but its terminator is invalid
+        request = b"*1\r\n$4\r\nPINGXX"
+
+        with socket.create_connection(
+            (HOST, PORT), timeout=3
+        ) as client:
+
+            with client.makefile("rb") as reader:
+
+                client.sendall(request)
+
+                response = reader.readline()
+
+                # Verify protocol error
+                self.assertTrue(
+                    response.startswith(b"-ERR Protocol error:"),
+                    f"Unexpected response: {response!r}"
+                )
+
+                # Verify connection closed
+                self.assertEqual(reader.read(1), b"")
+
+
+    def test_rejects_truncated_request(self):
+        # Declare a four-byte payload but send only two bytes
+        request = b"*1\r\n$4\r\nPI"
+
+        with socket.create_connection(
+            (HOST, PORT), timeout=3
+        ) as client:
+
+            with client.makefile("rb") as reader:
+
+                client.sendall(request)
+
+                # Tell the server no more request bytes are coming
+                client.shutdown(socket.SHUT_WR)
+
+                response = reader.readline()
+
+                # Verify protocol error
+                self.assertTrue(
+                    response.startswith(b"-ERR Protocol error:"),
+                    f"Unexpected response: {response!r}"
+                )
+
+                # Verify connection closed
+                self.assertEqual(reader.read(1), b"")
+
+
+class RespBoundaryTests(unittest.TestCase):
+    ping = b"*1\r\n$4\r\nPING\r\n"
+
+    def check_exchange(self, chunks, expected, closes=False):
+        with socket.create_connection((HOST, PORT), timeout=5) as client:
+            with client.makefile("rb") as reader:
+                for chunk in chunks:
+                    client.sendall(chunk)
+                self.assertEqual(reader.read(len(expected)), expected)
+                if closes:
+                    self.assertEqual(reader.read(1), b"")
+
+    def test_max_arguments(self):
+        request = b"*1024\r\n$4\r\nPING\r\n" + b"$0\r\n\r\n" * 1023
+        self.check_exchange([request, self.ping],
+                            b"-ERR wrong number of arguments for 'ping' command\r\n+PONG\r\n")
+
+    def test_too_many_arguments(self):
+        self.check_exchange([b"*1025\r\n"],
+                            b"-ERR Protocol error: too many command arguments\r\n", closes=True)
+
+    def test_max_bulk_size(self):
+        # A second argument reaches PING's arity check without storing the large value.
+        self.check_exchange([b"*2\r\n$4\r\nPING\r\n$1048576\r\n", b"x" * 1048576, b"\r\n"],
+                            b"-ERR wrong number of arguments for 'ping' command\r\n")
+
+    def test_oversize_bulk(self):
+        self.check_exchange([b"*1\r\n$1048577\r\n"],
+                            b"-ERR Protocol error: bulk string is too large\r\n", closes=True)
+
+    def test_max_length_line(self):
+        self.check_exchange([b"*" + b"0" * 63 + b"1\r\n$4\r\nPING\r\n"], b"+PONG\r\n")
+
+    def test_overlong_length_line(self):
+        self.check_exchange([b"*" + b"0" * 64 + b"1\r\n"],
+                            b"-ERR Protocol error: length line is too long\r\n", closes=True)
+
+    def test_empty_key_and_value(self):
+        self.check_exchange([b"*3\r\n$3\r\nSET\r\n$0\r\n\r\n$0\r\n\r\n",
+                             b"*2\r\n$3\r\nGET\r\n$0\r\n\r\n",
+                             b"*2\r\n$3\r\nDEL\r\n$0\r\n\r\n"],
+                            b"+OK\r\n$0\r\n\r\n:1\r\n")
+
+    def test_chunked_ping(self):
+        self.check_exchange([b"*", b"1\r", b"\n$", b"4\r", b"\nP", b"IN", b"G\r", b"\n"],
+                            b"+PONG\r\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
